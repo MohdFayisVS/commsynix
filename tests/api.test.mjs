@@ -15,5 +15,34 @@ function request(path,method='GET',body,cookie){return new Request('https://exam
 async function session(env,password){const r=await auth.onRequestPost({env,request:request('auth','POST',{username:env.ADMIN_USERNAME,password})});assert.equal(r.status,200);const set=r.headers.get('Set-Cookie');assert.match(set,/HttpOnly/);assert.match(set,/Secure/);assert.match(set,/SameSite=Strict/);return set.split(';')[0];}
 test('auth: setup fails closed; password verification, cookies, forgery and rotation',async()=>{const {env,password}=fixture();assert.equal((await auth.onRequestGet({env:{},request:request('auth')})).status,200);assert.equal((await (await auth.onRequestGet({env:{},request:request('auth')})).json()).configured,false);assert.equal((await auth.onRequestPost({env:{},request:request('auth','POST',{})})).status,503);assert.equal((await auth.onRequestPost({env,request:request('auth','POST',{username:env.ADMIN_USERNAME,password:'wrong'})})).status,401);const c=await session(env,password);assert.equal(await authorized(request('auth','GET',undefined,c),env),true);assert.equal(await authorized(request('auth','GET',undefined,c+'x'),env),false);assert.equal(await authorized(request('auth','GET',undefined,c),{...env,SESSION_SECRET:'a-different-session-secret-123456789012'}),false);const changed={...env,ADMIN_PASSWORD_HASH:env.ADMIN_PASSWORD_HASH.replace(/.$/,'A')};assert.equal(await authorized(request('auth','GET',undefined,c),changed),false);const logout=await auth.onRequestPost({env,request:request('auth','POST',{action:'logout'},c)});assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);});
 test('login rate limit and cross-origin request rejection',async()=>{const {env}=fixture();for(let i=0;i<10;i++)assert.equal((await auth.onRequestPost({env,request:request('auth','POST',{username:'test-admin',password:'wrong'})})).status,401);assert.equal((await auth.onRequestPost({env,request:request('auth','POST',{username:'test-admin',password:'wrong'})})).status,429);let called=false;const r=await middleware({request:new Request('https://example.com/api/content',{method:'POST',headers:{Origin:'https://attacker.example'}}),next:async()=>{called=true;return new Response('bad')}});assert.equal(r.status,403);assert.equal(called,false);});
-test('content persistence, invalid input, protected updates and banner uploads',async()=>{const {env,password,objects}=fixture();const f=new FormData();f.set('content',JSON.stringify({...defaults,heroTitle:'Updated headline'}));assert.equal((await content.onRequestPost({env,request:request('content','POST',f)})).status,403);const c=await session(env,password);f.set('banner',new File(['photo-bytes'],'banner.png',{type:'image/png'}));const r=await content.onRequestPost({env,request:request('content','POST',f,c)});assert.equal(r.status,200);const saved=await (await content.onRequestGet({env})).json();assert.equal(saved.heroTitle,'Updated headline');assert.equal(objects.has(saved.heroImage),true);const bad=new FormData();bad.set('content',JSON.stringify({...defaults,indiaPhone:'javascript:alert(1)'}));assert.equal((await content.onRequestPost({env,request:request('content','POST',bad,c)})).status,400);assert.equal((await (await content.onRequestGet({env})).json()).heroTitle,'Updated headline');});
+test('content persistence, protected updates and static banner paths', async () => {
+    const {env, password, objects} = fixture();
+    const heroImage = '/media/banner.png';
+    const contentForm = (overrides = {}) => {
+        const form = new FormData();
+        form.set('content', JSON.stringify({...defaults, heroTitle: 'Updated headline', heroImage, ...overrides}));
+        return form;
+    };
+
+    const form = contentForm();
+    assert.equal((await content.onRequestPost({env, request: request('content', 'POST', form)})).status, 403);
+    const cookie = await session(env, password);
+
+    const upload = contentForm({heroTitle: 'Rejected upload'});
+    upload.set('banner', new File(['photo-bytes'], 'banner.png', {type: 'image/png'}));
+    const rejectedUpload = await content.onRequestPost({env, request: request('content', 'POST', upload, cookie)});
+    assert.equal(rejectedUpload.status, 400);
+    assert.match((await rejectedUpload.json()).error, /\/media\/.*path/);
+
+    const savedResponse = await content.onRequestPost({env, request: request('content', 'POST', form, cookie)});
+    assert.equal(savedResponse.status, 200);
+    const saved = await (await content.onRequestGet({env})).json();
+    assert.equal(saved.heroTitle, 'Updated headline');
+    assert.equal(saved.heroImage, heroImage);
+    assert.equal(objects.size, 0);
+
+    const invalid = contentForm({heroTitle: 'Rejected change', indiaPhone: 'javascript:alert(1)'});
+    assert.equal((await content.onRequestPost({env, request: request('content', 'POST', invalid, cookie)})).status, 400);
+    assert.deepEqual(await (await content.onRequestGet({env})).json(), saved);
+});
 test('project and testimonial drafts are private, published entries show, deletion works',async()=>{const {env,password}=fixture(),c=await session(env,password);const pf=new FormData();pf.set('title','Draft project');pf.set('description','Project details');assert.equal((await projects.onRequestPost({env,request:request('projects','POST',pf,c)})).status,200);assert.equal((await (await projects.onRequestGet({env,request:request('projects')})).json()).length,0);assert.equal((await projects.onRequestGet({env,request:request('projects?admin')})).status,401);const tr={id:'t1',name:'Client',quote:'Client feedback',published:false};assert.equal((await testimonials.onRequestPost({env,request:request('testimonials','POST',tr,c)})).status,200);assert.equal((await (await testimonials.onRequestGet({env,request:request('testimonials')})).json()).length,0);await testimonials.onRequestPost({env,request:request('testimonials','POST',{...tr,published:true},c)});assert.equal((await (await testimonials.onRequestGet({env,request:request('testimonials')})).json()).length,1);assert.equal((await testimonials.onRequestDelete({env,request:request('testimonials','DELETE',{id:'t1'})})).status,403);await testimonials.onRequestDelete({env,request:request('testimonials','DELETE',{id:'t1'},c)});assert.equal((await (await testimonials.onRequestGet({env,request:request('testimonials')})).json()).length,0);});
